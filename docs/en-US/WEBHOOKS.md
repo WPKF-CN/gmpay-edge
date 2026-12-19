@@ -96,7 +96,7 @@ create duplicate business events or callback deliveries.
 
 Terminal delivery history follows the audit retention setting. Retention runs
 on every fifth maintenance minute in bounded chunks while expired rows remain,
-so a steady stream of deliveries, receipts, and task runs never outgrows the
+so a steady stream of deliveries, receipts, and audit rows never outgrows the
 cleanup while user requests keep the D1 writer to themselves in between.
 
 ## Runtime notes

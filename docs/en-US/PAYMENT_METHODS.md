@@ -66,6 +66,10 @@ changing or disabling the method cannot rewrite historical payment details.
 
 ## Scan completeness and provider limits
 
+Dispatch is throttled per task by `scheduler_task_state`: it defaults to every
+five minutes (`payments.scan_interval_ms`, minimum 60,000 milliseconds) and uses
+exponential failure backoff instead of a `system_settings` lease.
+
 Production scanners do not assume that one provider response contains every payment. TRON follows TronGrid `meta.fingerprint` cursors, TON Center v3 uses `limit`/`offset`, Aptos Indexer uses GraphQL offsets, Solana follows `getSignaturesForAddress.before`, and OKX Funding Bills follows the official `after=billId` cursor. Binance Pay has no page cursor, so a full 100-row response causes deterministic time-window bisection until every sub-window is complete. EVM ERC-20 log ranges are split into contiguous provider-safe block windows. Every history walk is bounded below by the order's creation time minus a 15-minute clock-skew margin (TronGrid `min_timestamp`, TON Center `start_utime`/`start_lt`, Aptos `transaction_timestamp`, Solana `blockTime`, Binance/OKX start time), so a shared address's lifetime history never enters a scan. Every paginated adapter has a bounded row and page guard; when the guard is reached the adapter returns the newest rows as a marked truncated scan instead of failing, and a repeated provider cursor still fails visibly.
 
 The scheduled dispatcher orders active payments by `last_payment_scan_at`; it advances that value only after Cloudflare Queues accepts the complete batch. This rotates fairly through more active orders than the configured batch size and retries the same orders if enqueueing fails. Each order also stores a monotonic provider cursor after a complete successful scan. Empty or failed scans do not advance it; a truncated scan advances it only to the block the adapter fully covered (EVM), or not at all when the unscanned remainder is older than the returned rows (TRON, TON, Aptos, Solana). An EVM cursor that fell behind the log lookback or the native block window resumes at the window edge and moves to the scanned chain head. A transfer that cannot be attributed to one shared-address order is written to the audit log as `payment.scan_unattributed` (once per transfer per day) and caps the cursor at its block so a later scan re-discovers it. Previously detected unconfirmed transactions are refreshed by hash on every scan, including scans whose address discovery failed, so confirmation and reorganization checks never stall behind a provider fault. Only `network`, `authentication`, `rate_limit`, and `invalid_response` faults change a connection's health; per-order scan limits and logic errors are recorded as `payment.scan_failed` without touching it.
@@ -186,9 +190,10 @@ Each rate page has its own sync settings. Crypto settings select Binance or OKX
 and an automatic interval. Fiat settings select a provider (currently
 `exchangerate.host`), its API Key, an automatic interval, and an adjustment in
 basis points. Each category has an independent automatic-sync switch. The
-one-minute Cron skips disabled categories and otherwise executes only when the
-saved interval is due. **Run now** first saves the current settings and then
-bypasses both the automatic-sync switch and due-time check.
+one-minute Cron skips disabled categories and otherwise executes inline, without
+a Queue message, only when the saved interval is due. **Run now** first saves the
+current settings and then bypasses both the automatic-sync switch and due-time
+check.
 
 A fresh database seeds the pairs that can be synchronized, not a fabricated
 zero quote. Before the first successful observation, `raw_rate` and `rate` are

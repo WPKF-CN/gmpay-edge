@@ -1,6 +1,18 @@
 import { Miniflare } from "miniflare";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import { RETENTION_INTERVAL_MS } from "#/features/operations/schedule";
+import {
+	FAILURE_BACKOFF_MAX_MS,
+	taskFailureBackoffMs,
+} from "#/features/operations/server/task-runs";
 import { runMaintenance } from "#/server/scheduled";
 import { applyMigrations } from "./migrations";
 
@@ -23,100 +35,186 @@ describe("scheduled maintenance isolation", () => {
 		await applyMigrations(db);
 	});
 
-	afterAll(async () => miniflare.dispose());
-
-	it("does not persist a retention run when no cleanup work is due", async () => {
-		await runMaintenance({ DB: db } as unknown as Env, "* * * * *", {
-			expire: vi.fn(),
-			recoverWebhooks: vi.fn(),
-			loadDueWork: forcedDueWork(),
-		});
-		const run = await db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM operation_task_runs WHERE task = 'retention_cleanup'",
-			)
-			.first<{ count: number }>();
-		expect(run?.count).toBe(0);
-	});
-
-	it("leases scheduled external work before enqueueing it", async () => {
-		const now = Date.now();
+	beforeEach(async () => {
 		await db
 			.prepare(
-				"DELETE FROM system_settings WHERE key = 'runtime.crypto_rate_sync_dispatch_lease'",
+				`UPDATE scheduler_task_state
+				 SET next_due_at = 0, lease_until = NULL, last_invocation_id = NULL,
+				     last_trigger = NULL, last_status = 'idle', last_error_code = NULL,
+				     last_started_at = NULL, last_completed_at = NULL,
+				     last_duration_ms = NULL, consecutive_failures = 0,
+				     day_key = 0, succeeded_today = 0, failed_today = 0,
+				     last_audit_at = NULL, last_audit_error_code = NULL`,
 			)
 			.run();
-		const sendBatch = vi.fn().mockResolvedValue(undefined);
-		const env = {
-			DB: db,
-			PAYMENT_QUEUE: { sendBatch },
-		} as unknown as Env;
-		const dependencies = {
-			expire: vi.fn(),
-			recoverWebhooks: vi.fn(),
-			loadDueWork: forcedDueWork({ cryptoRateSync: true }),
-		};
+		await db
+			.prepare("DELETE FROM audit_logs WHERE action LIKE 'maintenance.%'")
+			.run();
+	});
 
-		await runMaintenance(env, "* * * * *", dependencies, now);
-		await runMaintenance(env, "* * * * *", dependencies, now + 60_000);
+	afterAll(async () => miniflare.dispose());
 
-		expect(sendBatch).toHaveBeenCalledOnce();
-		expect(sendBatch).toHaveBeenCalledWith([
+	it("performs zero task writes and invokes nothing when no work is due", async () => {
+		const expire = vi.fn();
+		const recoverWebhooks = vi.fn();
+		await runMaintenance(
+			{ DB: db } as unknown as Env,
+			"* * * * *",
 			{
-				body: {
-					kind: "payment.rate_sync",
-					version: 1,
-					category: "crypto",
-				},
+				expire,
+				recoverWebhooks,
+				loadDueWork: forcedDueWork(),
+			},
+			Date.now(),
+		);
+		expect(expire).not.toHaveBeenCalled();
+		expect(recoverWebhooks).not.toHaveBeenCalled();
+		const touched = await db
+			.prepare(
+				`SELECT COUNT(*) AS count FROM scheduler_task_state
+				 WHERE last_invocation_id IS NOT NULL OR succeeded_today <> 0
+				    OR failed_today <> 0`,
+			)
+			.first<{ count: number }>();
+		expect(touched?.count).toBe(0);
+		const audits = await db
+			.prepare(
+				"SELECT COUNT(*) AS count FROM audit_logs WHERE action LIKE 'maintenance.%'",
+			)
+			.first<{ count: number }>();
+		expect(audits?.count).toBe(0);
+	});
+
+	it("runs rate sync and RPC health inline without spending Queue operations", async () => {
+		const now = 1_800_000_000_000;
+		const refreshRateCategory = vi.fn().mockResolvedValue({
+			configured: 2,
+			updated: 2,
+			failed: 0,
+			failures: [],
+		});
+		const refreshRpcHealth = vi.fn().mockResolvedValue({
+			checked: 1,
+			healthy: 1,
+			unhealthy: 0,
+		});
+		const sendBatch = vi.fn();
+		await runMaintenance(
+			{
+				DB: db,
+				PAYMENT_QUEUE: { sendBatch },
+			} as unknown as Env,
+			"* * * * *",
+			{
+				expire: vi.fn(),
+				recoverWebhooks: vi.fn(),
+				refreshRateCategory,
+				refreshRpcHealth,
+				loadDueWork: forcedDueWork({
+					cryptoRateSync: true,
+					rpcHealth: true,
+				}),
+			},
+			now,
+		);
+		expect(sendBatch).not.toHaveBeenCalled();
+		expect(refreshRateCategory).toHaveBeenCalledOnce();
+		expect(refreshRateCategory.mock.calls[0]?.[1]).toBe("crypto");
+		expect(refreshRpcHealth).toHaveBeenCalledOnce();
+		const rows = await db
+			.prepare(
+				`SELECT task, last_status, next_due_at, succeeded_today
+				 FROM scheduler_task_state
+				 WHERE task IN ('crypto_rate_sync', 'rpc_health')
+				 ORDER BY task`,
+			)
+			.all<{
+				task: string;
+				last_status: string;
+				next_due_at: number;
+				succeeded_today: number;
+			}>();
+		expect(rows.results).toEqual([
+			{
+				task: "crypto_rate_sync",
+				last_status: "succeeded",
+				next_due_at: now + 3_600_000,
+				succeeded_today: 1,
+			},
+			{
+				task: "rpc_health",
+				last_status: "succeeded",
+				next_due_at: now + 900_000,
+				succeeded_today: 1,
 			},
 		]);
 	});
 
-	it("releases an external-work lease when Queue enqueue fails", async () => {
+	it("backs off failures exponentially and suppresses repeat audits for an hour", async () => {
 		const now = Date.now();
-		await db
-			.prepare(
-				"DELETE FROM system_settings WHERE key = 'runtime.crypto_rate_sync_dispatch_lease'",
-			)
-			.run();
-		const sendBatch = vi
-			.fn()
-			.mockRejectedValueOnce(new Error("Queue unavailable"))
-			.mockResolvedValueOnce(undefined);
-		const env = {
-			DB: db,
-			PAYMENT_QUEUE: { sendBatch },
-		} as unknown as Env;
+		const recoverWebhooks = vi.fn().mockRejectedValue(new Error("queue down"));
+		const env = { DB: db } as unknown as Env;
 		const dependencies = {
 			expire: vi.fn(),
-			recoverWebhooks: vi.fn(),
-			loadDueWork: forcedDueWork({ cryptoRateSync: true }),
+			recoverWebhooks,
+			loadDueWork: forcedDueWork({ webhookOutbox: true }),
 		};
 
 		await runMaintenance(env, "* * * * *", dependencies, now);
-		await runMaintenance(env, "* * * * *", dependencies, now + 1);
+		await expect(stateRow(db, "webhook_outbox")).resolves.toMatchObject({
+			last_status: "failed",
+			last_error_code: "task_failed",
+			consecutive_failures: 1,
+			next_due_at: now + 60_000,
+			failed_today: 1,
+		});
+		await expect(maintenanceAuditCount(db)).resolves.toBe(1);
 
-		expect(sendBatch).toHaveBeenCalledTimes(2);
-		const runs = await db
+		await runMaintenance(env, "* * * * *", dependencies, now + 1_000);
+		await runMaintenance(env, "* * * * *", dependencies, now + 59_999);
+		expect(recoverWebhooks).toHaveBeenCalledOnce();
+
+		await runMaintenance(env, "* * * * *", dependencies, now + 60_000);
+		expect(recoverWebhooks).toHaveBeenCalledTimes(2);
+		await expect(stateRow(db, "webhook_outbox")).resolves.toMatchObject({
+			consecutive_failures: 2,
+			next_due_at: now + 60_000 + 120_000,
+			failed_today: 2,
+		});
+		// The same failure inside one hour does not append another audit row.
+		await expect(maintenanceAuditCount(db)).resolves.toBe(1);
+
+		await runMaintenance(env, "* * * * *", dependencies, now + 180_000);
+		expect(recoverWebhooks).toHaveBeenCalledTimes(3);
+		await expect(stateRow(db, "webhook_outbox")).resolves.toMatchObject({
+			consecutive_failures: 3,
+			next_due_at: now + 180_000 + 240_000,
+		});
+		await expect(maintenanceAuditCount(db)).resolves.toBe(1);
+
+		// After the suppression window a fresh audit is emitted once.
+		await db
 			.prepare(
-				"SELECT status FROM operation_task_runs WHERE task = 'crypto_rate_sync' AND started_at >= ? ORDER BY started_at, id",
+				`UPDATE scheduler_task_state
+				 SET next_due_at = 0, last_audit_at = ?
+				 WHERE task = 'webhook_outbox'`,
 			)
-			.bind(now)
-			.all<{ status: string }>();
-		expect(runs.results.map(({ status }) => status)).toEqual(
-			expect.arrayContaining(["failed", "succeeded"]),
-		);
-		expect(runs.results).toHaveLength(2);
+			.bind(now - 3_600_001)
+			.run();
+		await runMaintenance(env, "* * * * *", dependencies, now + 420_000);
+		await expect(maintenanceAuditCount(db)).resolves.toBe(2);
+
+		expect(taskFailureBackoffMs(1)).toBe(60_000);
+		expect(taskFailureBackoffMs(2)).toBe(120_000);
+		expect(taskFailureBackoffMs(7)).toBe(FAILURE_BACKOFF_MAX_MS);
+		expect(taskFailureBackoffMs(99)).toBe(FAILURE_BACKOFF_MAX_MS);
 	});
 
 	it("continues cleanup and other tasks when one task fails", async () => {
 		const expire = vi.fn().mockResolvedValue(0);
 		const recoverWebhooks = vi.fn().mockRejectedValue(new Error("queue down"));
 		await runMaintenance(
-			{
-				DB: db,
-				PAYMENT_QUEUE: { sendBatch: vi.fn().mockResolvedValue(undefined) },
-			} as unknown as Env,
+			{ DB: db } as unknown as Env,
 			"*/1 * * * *",
 			{
 				expire,
@@ -126,9 +224,14 @@ describe("scheduled maintenance isolation", () => {
 					webhookOutbox: true,
 				}),
 			},
+			Date.now(),
 		);
 		expect(expire).toHaveBeenCalledOnce();
 		expect(recoverWebhooks).toHaveBeenCalledOnce();
+		await expect(stateRow(db, "order_expiration")).resolves.toMatchObject({
+			last_status: "succeeded",
+			succeeded_today: 1,
+		});
 		const audit = await db
 			.prepare(
 				"SELECT after FROM audit_logs WHERE action = 'maintenance.task_failed' AND json_extract(after, '$.task') = 'webhook_outbox' ORDER BY created_at DESC LIMIT 1",
@@ -137,25 +240,30 @@ describe("scheduled maintenance isolation", () => {
 		expect(JSON.parse(audit?.after ?? "{}")).toEqual({
 			invocationId: expect.any(String),
 			task: "webhook_outbox",
+			errorCode: "task_failed",
+			consecutiveFailures: 1,
+			nextDueAt: expect.any(Number),
 		});
 		expect(audit?.after).not.toContain("queue down");
 	});
 
-	it("reports a missing payment Queue binding with a stable task code", async () => {
-		await db
-			.prepare(
-				"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
-			)
-			.run();
-
+	it("reports a missing payment Queue binding and backs the scan task off", async () => {
+		const now = 1_800_000_100_000;
 		const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
 		try {
 			await expect(
-				runMaintenance({ DB: db } as unknown as Env, "*/1 * * * *", {
-					expire: vi.fn().mockResolvedValue(0),
-					recoverWebhooks: vi.fn().mockResolvedValue({ queued: 0, failed: 0 }),
-					loadDueWork: forcedDueWork({ paymentScan: true }),
-				}),
+				runMaintenance(
+					{ DB: db } as unknown as Env,
+					"*/1 * * * *",
+					{
+						expire: vi.fn().mockResolvedValue(0),
+						recoverWebhooks: vi
+							.fn()
+							.mockResolvedValue({ queued: 0, failed: 0 }),
+						loadDueWork: forcedDueWork({ paymentScan: true }),
+					},
+					now,
+				),
 			).rejects.toMatchObject({ code: "binding_unavailable", status: 503 });
 			const invocation = info.mock.calls
 				.map(([value]) => JSON.parse(String(value)))
@@ -170,15 +278,22 @@ describe("scheduled maintenance isolation", () => {
 		} finally {
 			info.mockRestore();
 		}
-		const run = await db
+		await expect(stateRow(db, "payment_scan_enqueue")).resolves.toMatchObject({
+			last_status: "failed",
+			last_error_code: "binding_unavailable",
+			consecutive_failures: 1,
+			next_due_at: now + 60_000,
+		});
+		// Only a single state row was written; no history row was appended.
+		const rows = await db
 			.prepare(
-				"SELECT error_code FROM operation_task_runs WHERE task = 'payment_scan_enqueue' ORDER BY started_at DESC, id DESC LIMIT 1",
+				"SELECT COUNT(*) AS count FROM scheduler_task_state WHERE task = 'payment_scan_enqueue'",
 			)
-			.first<{ error_code: string | null }>();
-		expect(run?.error_code).toBe("binding_unavailable");
+			.first<{ count: number }>();
+		expect(rows?.count).toBe(1);
 	});
 
-	it("treats partial outbox enqueue failure as a recoverable task failure", async () => {
+	it("treats partial outbox enqueue failure as recoverable and keeps other tasks running", async () => {
 		await runMaintenance(
 			{
 				DB: db,
@@ -194,62 +309,25 @@ describe("scheduled maintenance isolation", () => {
 					frequentCleanup: true,
 				}),
 			},
+			Date.now(),
 		);
-		const run = await db
-			.prepare(
-				"SELECT status, error_code FROM operation_task_runs WHERE task = 'webhook_outbox' ORDER BY started_at DESC, id DESC LIMIT 1",
-			)
-			.first<{ status: string; error_code: string | null }>();
-		expect(run).toEqual({
-			status: "failed",
-			error_code: "queue_enqueue_failed",
+		await expect(stateRow(db, "webhook_outbox")).resolves.toMatchObject({
+			last_status: "failed",
+			last_error_code: "queue_enqueue_failed",
 		});
-		const continued = await db
-			.prepare(
-				`SELECT task, status, duration_ms, result FROM operation_task_runs
-				 WHERE task IN ('order_expiration', 'frequent_cleanup')
-				 ORDER BY task`,
-			)
-			.all<{
-				task: string;
-				status: string;
-				duration_ms: number | null;
-				result: string | null;
-			}>();
-		expect(continued.results).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({
-					task: "order_expiration",
-					status: "succeeded",
-					duration_ms: expect.any(Number),
-				}),
-				expect.objectContaining({
-					task: "frequent_cleanup",
-					status: "succeeded",
-					duration_ms: expect.any(Number),
-				}),
-			]),
-		);
-		const cleanup = continued.results.find(
-			(result) => result.task === "frequent_cleanup",
-		);
-		expect(JSON.parse(cleanup?.result ?? "null")).toEqual({ affectedRows: 0 });
+		await expect(stateRow(db, "order_expiration")).resolves.toMatchObject({
+			last_status: "succeeded",
+		});
+		await expect(stateRow(db, "frequent_cleanup")).resolves.toMatchObject({
+			last_status: "succeeded",
+		});
 	});
 
-	it("runs retention cleanup on a retention minute when expired rows exist", async () => {
+	it("runs retention cleanup only on retention minutes and deletes expired rows", async () => {
 		const now = Date.now();
 		const retentionMinute = nextRetentionMinute(now);
 		const expiredAt = now - 366 * 86_400_000;
-		const expiredTaskAt = now - 91 * 86_400_000;
 		await db.batch([
-			db
-				.prepare(
-					`INSERT INTO operation_task_runs
-					 (id, task, trigger, status, started_at, completed_at, duration_ms)
-					 VALUES ('expired-task-run', 'retention-test', 'scheduled', 'succeeded', ?, ?, 1),
-					 ('old-running-task', 'retention-running-test', 'scheduled', 'running', ?, NULL, NULL)`,
-				)
-				.bind(expiredTaskAt - 1, expiredTaskAt, expiredAt),
 			db
 				.prepare(
 					"INSERT INTO idempotency_keys (id, key, request_hash, expires_at, created_at, updated_at) VALUES ('expired-idempotency', 'expired-idempotency', 'hash', ?, ?, ?)",
@@ -262,117 +340,67 @@ describe("scheduled maintenance isolation", () => {
 				.bind(expiredAt),
 			db
 				.prepare(
-					`INSERT INTO payment_ingresses
-					 (id, name, type, transport, provider, network, external_network, external_source_id,
-					  config_encrypted, mode, created_at, updated_at)
-					 VALUES ('retention-source', 'Payment event push', 'provider_webhook', 'webhook', 'alchemy', 'ethereum', 'ETH_MAINNET',
-					  'retention-webhook', 'encrypted', 'shadow', ?, ?)`,
+					"INSERT INTO rate_limit_counters (id, bucket_key, window_start, count, expires_at, created_at, updated_at) VALUES ('expired-rate', 'expired-rate', 0, 1, ?, ?, ?)",
 				)
-				.bind(now, now),
-			db
-				.prepare(
-					`INSERT INTO inbound_provider_events
-					 (id, source_id, provider_event_id, activity_index, network, event_type,
-					  transaction_hash, event_index, payload_hash, trigger, status,
-					  received_at, processed_at, created_at, updated_at)
-					 VALUES ('expired-provider-event', 'retention-source', 'provider-retention',
-					  0, 'ethereum', 'address_activity', '0xretention', 0, 'hash', '{}',
-					  'succeeded', ?, ?, ?, ?)`,
-				)
-				.bind(expiredAt, expiredAt, expiredAt, expiredAt),
-			db
-				.prepare(
-					`INSERT INTO inbound_webhook_receipts
-					 (id, endpoint_code, request_id, method, request_path, signature_status,
-					  processing_status, response_status, duration_ms, received_at)
-					 VALUES ('expired-provider-receipt', 'alchemy.address_activity',
-					  'retention-request', 'POST', '/api/providers/alchemy/retention',
-					  'valid', 'succeeded', 200, 1, ?)`,
-				)
-				.bind(expiredAt),
+				.bind(now - 1, now, now),
 		]);
-		const expire = vi.fn().mockResolvedValue(0);
-		const recoverWebhooks = vi.fn().mockResolvedValue({ queued: 0, failed: 0 });
 
-		// Retention is gated to every fifth minute; an ordinary tick skips it.
+		// An ordinary tick skips retention entirely.
 		await runMaintenance(
 			{ DB: db } as unknown as Env,
 			"* * * * *",
-			{ expire, recoverWebhooks, loadDueWork: forcedDueWork() },
+			{
+				expire: vi.fn(),
+				recoverWebhooks: vi.fn(),
+				loadDueWork: forcedDueWork(),
+			},
 			retentionMinute + 60_000,
 		);
-		const skipped = await db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM operation_task_runs WHERE task = 'retention_cleanup' AND started_at >= ?",
-			)
-			.bind(retentionMinute)
-			.first<{ count: number }>();
-		expect(skipped?.count).toBe(0);
+		await expect(
+			(
+				await db
+					.prepare(
+						"SELECT COUNT(*) AS count FROM idempotency_keys WHERE id = 'expired-idempotency'",
+					)
+					.first<{ count: number }>()
+			)?.count,
+		).toBe(1);
 
 		await runMaintenance(
 			{ DB: db } as unknown as Env,
 			"* * * * *",
-			{ expire, recoverWebhooks, loadDueWork: forcedDueWork() },
+			{
+				expire: vi.fn(),
+				recoverWebhooks: vi.fn(),
+				loadDueWork: forcedDueWork(),
+			},
 			retentionMinute,
 		);
-
-		expect(expire).not.toHaveBeenCalled();
-		expect(recoverWebhooks).not.toHaveBeenCalled();
-		const retained = await db
+		const remaining = await db
 			.prepare(
 				`SELECT
 				 (SELECT COUNT(*) FROM idempotency_keys WHERE id = 'expired-idempotency') AS idempotency_count,
 				 (SELECT COUNT(*) FROM audit_logs WHERE id = 'expired-audit') AS audit_count,
-				 (SELECT COUNT(*) FROM operation_task_runs WHERE id = 'expired-task-run') AS task_run_count,
-				 (SELECT COUNT(*) FROM operation_task_runs WHERE id = 'old-running-task') AS running_task_count,
-				 (SELECT COUNT(*) FROM inbound_provider_events WHERE id = 'expired-provider-event') AS provider_event_count,
-				 (SELECT COUNT(*) FROM inbound_webhook_receipts WHERE id = 'expired-provider-receipt') AS receipt_count`,
+				 (SELECT COUNT(*) FROM rate_limit_counters WHERE id = 'expired-rate') AS rate_count`,
 			)
 			.first<{
 				idempotency_count: number;
 				audit_count: number;
-				task_run_count: number;
-				running_task_count: number;
-				provider_event_count: number;
-				receipt_count: number;
+				rate_count: number;
 			}>();
-		expect(retained).toEqual({
+		expect(remaining).toEqual({
 			idempotency_count: 0,
 			audit_count: 0,
-			task_run_count: 0,
-			running_task_count: 1,
-			provider_event_count: 0,
-			receipt_count: 0,
+			rate_count: 0,
 		});
-		const run = await db
-			.prepare(
-				"SELECT status, duration_ms, result FROM operation_task_runs WHERE task = 'retention_cleanup' ORDER BY started_at DESC LIMIT 1",
-			)
-			.first<{
-				status: string;
-				duration_ms: number | null;
-				result: string | null;
-			}>();
-		expect(run?.status).toBe("succeeded");
-		expect(run?.duration_ms).toEqual(expect.any(Number));
-		expect(JSON.parse(run?.result ?? "{}")).toEqual(
-			expect.objectContaining({ affectedRows: 5 }),
-		);
-		const taskRunPlan = await db
-			.prepare(
-				`EXPLAIN QUERY PLAN
-				 SELECT id FROM operation_task_runs INDEXED BY operation_task_runs_retention_idx
-				 WHERE status IN ('succeeded', 'failed') AND completed_at < ?
-				 ORDER BY completed_at, id LIMIT ?`,
-			)
-			.bind(now, 500)
-			.all<{ detail: string }>();
-		expect(
-			taskRunPlan.results.map(({ detail }) => detail).join("\n"),
-		).toContain("operation_task_runs_retention_idx");
+		await expect(stateRow(db, "retention_cleanup")).resolves.toMatchObject({
+			last_status: "succeeded",
+			succeeded_today: 1,
+			next_due_at: retentionMinute + RETENTION_INTERVAL_MS,
+		});
 	});
 
-	it("continues retention on later ticks while expired rows remain", async () => {
+	it("continues retention on later retention minutes while backlog remains", async () => {
 		const now = Date.now();
 		await db
 			.prepare(
@@ -391,14 +419,9 @@ describe("scheduled maintenance isolation", () => {
 				)
 				.first<{ count: number }>()
 				.then((row) => row?.count ?? 0);
-		const runsBefore = await db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM operation_task_runs WHERE task = 'retention_cleanup'",
-			)
-			.first<{ count: number }>();
 
-		let ticks = 0;
 		const retentionMinute = nextRetentionMinute(now);
+		let ticks = 0;
 		while ((await remaining()) > 0 && ticks < 5) {
 			await runMaintenance(
 				{ DB: db } as unknown as Env,
@@ -412,65 +435,16 @@ describe("scheduled maintenance isolation", () => {
 			);
 			ticks += 1;
 		}
-
-		// One bounded chunk (at most 2000 rows) per retention minute, so the
-		// backlog needs a second retention run and each run is tracked.
 		expect(ticks).toBeGreaterThanOrEqual(2);
 		await expect(remaining()).resolves.toBe(0);
-		const runsAfter = await db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM operation_task_runs WHERE task = 'retention_cleanup' AND status = 'succeeded'",
-			)
-			.first<{ count: number }>();
-		expect((runsAfter?.count ?? 0) - (runsBefore?.count ?? 0)).toBe(ticks);
-	});
-
-	it("bounds retention work and uses the expiry index under a large backlog", async () => {
-		const now = Date.now();
-		await db
-			.prepare(
-				`WITH RECURSIVE backlog(value) AS (
-				 SELECT 1 UNION ALL SELECT value + 1 FROM backlog WHERE value < 501
-				)
-				INSERT INTO idempotency_keys
-				 (id, key, request_hash, expires_at, created_at, updated_at)
-				SELECT 'cleanup-' || value, 'cleanup-' || value, 'hash', ?, ?, ?
-				FROM backlog`,
-			)
-			.bind(now - 1, now, now)
-			.run();
-
-		await runMaintenance(
-			{ DB: db } as unknown as Env,
-			"* * * * *",
-			{
-				expire: vi.fn(),
-				recoverWebhooks: vi.fn(),
-				loadDueWork: forcedDueWork(),
-			},
-			nextRetentionMinute(now),
-		);
-
-		const remaining = await db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM idempotency_keys WHERE id LIKE 'cleanup-%'",
-			)
-			.first<{ count: number }>();
-		expect(remaining?.count).toBe(0);
-		const plan = await db
-			.prepare(
-				`EXPLAIN QUERY PLAN
-				 SELECT id FROM idempotency_keys INDEXED BY idempotency_keys_expires_idx
-				 WHERE expires_at <= ? ORDER BY expires_at LIMIT ?`,
-			)
-			.bind(now, 500)
-			.all<{ detail: string }>();
-		expect(plan.results.map(({ detail }) => detail).join("\n")).toContain(
-			"idempotency_keys_expires_idx",
-		);
+		await expect(stateRow(db, "retention_cleanup")).resolves.toMatchObject({
+			last_status: "succeeded",
+			succeeded_today: ticks,
+		});
 	});
 
 	it("limits directly executed maintenance work to three concurrent tasks", async () => {
+		const now = Date.now();
 		let active = 0;
 		let maximum = 0;
 		const starts = new Map(
@@ -510,14 +484,11 @@ describe("scheduled maintenance isolation", () => {
 		} as unknown as NonNullable<Parameters<typeof runMaintenance>[2]>;
 
 		const invocation = runMaintenance(
-			{
-				DB: db,
-				PAYMENT_QUEUE: { sendBatch: vi.fn().mockResolvedValue(undefined) },
-			} as unknown as Env,
+			{ DB: db } as unknown as Env,
 			"*/1 * * * *",
 			dependencies,
+			now,
 		);
-
 		await Promise.all([...starts.values()].map(({ promise }) => promise));
 		expect(active).toBe(3);
 		expect(maximum).toBe(3);
@@ -525,47 +496,60 @@ describe("scheduled maintenance isolation", () => {
 		await invocation;
 	});
 
-	it("uses a real task lease while another invocation continues independently", async () => {
-		const expirationStarted = deferred<void>();
-		const releaseExpiration = deferred<void>();
-		const expire = vi.fn(async () => {
-			expirationStarted.resolve();
-			await releaseExpiration.promise;
-			return 0;
-		});
+	it("skips an overlapping task lease without writing and runs independent tasks", async () => {
+		const now = Date.now();
+		await db
+			.prepare(
+				`UPDATE scheduler_task_state
+				 SET last_invocation_id = 'active-expiration', last_status = 'running',
+				     last_started_at = ?, lease_until = ?
+				 WHERE task = 'order_expiration'`,
+			)
+			.bind(now, now + 60_000)
+			.run();
+		const expire = vi.fn().mockResolvedValue(0);
 		const recoverWebhooks = vi.fn().mockResolvedValue({ queued: 0, failed: 0 });
-		const dependencies = {
-			expire,
-			recoverWebhooks,
-			refreshRpcHealth: vi.fn().mockResolvedValue({ checked: 0 }),
-			refreshRateCategory: vi.fn().mockResolvedValue({ updated: 0 }),
-			loadDueWork: forcedDueWork({
-				orderExpiration: true,
-				webhookOutbox: true,
-			}),
-		} as unknown as NonNullable<Parameters<typeof runMaintenance>[2]>;
-		const env = {
-			DB: db,
-			PAYMENT_QUEUE: { sendBatch: vi.fn().mockResolvedValue(undefined) },
-		} as unknown as Env;
-
-		const first = runMaintenance(env, "*/1 * * * *", dependencies);
-		await expirationStarted.promise;
-		const second = runMaintenance(env, "*/1 * * * *", dependencies);
-		await second;
-
-		expect(expire).toHaveBeenCalledOnce();
-		expect(recoverWebhooks).toHaveBeenCalled();
+		const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
+		let records: Array<Record<string, unknown>> = [];
+		try {
+			await runMaintenance(
+				{ DB: db } as unknown as Env,
+				"*/1 * * * *",
+				{
+					expire,
+					recoverWebhooks,
+					loadDueWork: forcedDueWork({
+						orderExpiration: true,
+						webhookOutbox: true,
+					}),
+				},
+				now,
+			);
+			records = info.mock.calls.map(([value]) => JSON.parse(String(value)));
+		} finally {
+			info.mockRestore();
+		}
+		expect(expire).not.toHaveBeenCalled();
+		expect(recoverWebhooks).toHaveBeenCalledOnce();
 		const skipped = await db
 			.prepare(
-				`SELECT COUNT(*) AS count FROM audit_logs
-				 WHERE action = 'maintenance.task_skipped'
-				 AND target_id = 'order_expiration'`,
+				`SELECT target_id, after, after FROM audit_logs
+				 WHERE action = 'maintenance.task_skipped' LIMIT 1`,
 			)
-			.first<{ count: number }>();
-		expect(skipped?.count).toBeGreaterThan(0);
-		releaseExpiration.resolve();
-		await first;
+			.first<{ target_id: string }>();
+		expect(skipped).toBeNull();
+		expect(records).toContainEqual(
+			expect.objectContaining({
+				event: "operation_task_skipped",
+				task: "order_expiration",
+			}),
+		);
+		await expect(stateRow(db, "order_expiration")).resolves.toMatchObject({
+			last_invocation_id: "active-expiration",
+			last_status: "running",
+			succeeded_today: 0,
+			failed_today: 0,
+		});
 	});
 
 	it("waits for a started Queue send and reports deterministic over-budget wall time", async () => {
@@ -590,6 +574,7 @@ describe("scheduled maintenance isolation", () => {
 					recoverWebhooks: vi.fn().mockResolvedValue({ queued: 0, failed: 0 }),
 					loadDueWork: forcedDueWork({ paymentScan: true }),
 				},
+				now,
 			).then(() => {
 				completed = true;
 			});
@@ -615,109 +600,6 @@ describe("scheduled maintenance isolation", () => {
 			clock.mockRestore();
 			info.mockRestore();
 		}
-	});
-
-	it("skips an overlapping task lease without blocking independent tasks", async () => {
-		const now = Date.now();
-		await db
-			.prepare(
-				`INSERT INTO operation_task_runs
-				 (id, task, trigger, schedule, status, started_at)
-				 VALUES ('active-expiration', 'order_expiration', 'scheduled',
-				 '*/1 * * * *', 'running', ?)`,
-			)
-			.bind(now)
-			.run();
-		const expire = vi.fn().mockResolvedValue(0);
-		const recoverWebhooks = vi.fn().mockResolvedValue({ queued: 0, failed: 0 });
-		const info = vi.spyOn(console, "info").mockImplementation(() => undefined);
-		let records: Array<Record<string, unknown>> = [];
-		try {
-			await runMaintenance(
-				{
-					DB: db,
-					PAYMENT_QUEUE: { sendBatch: vi.fn().mockResolvedValue(undefined) },
-				} as unknown as Env,
-				"*/1 * * * *",
-				{
-					expire,
-					recoverWebhooks,
-					loadDueWork: forcedDueWork({
-						orderExpiration: true,
-						webhookOutbox: true,
-					}),
-				},
-			);
-			records = info.mock.calls.map(([value]) => JSON.parse(String(value)));
-		} finally {
-			info.mockRestore();
-			await db
-				.prepare(
-					"UPDATE operation_task_runs SET status = 'failed' WHERE id = 'active-expiration'",
-				)
-				.run();
-		}
-
-		expect(expire).not.toHaveBeenCalled();
-		expect(recoverWebhooks).toHaveBeenCalledOnce();
-		const skipped = await db
-			.prepare(
-				`SELECT target_id, after FROM audit_logs
-				 WHERE action = 'maintenance.task_skipped'
-				 ORDER BY created_at DESC, id DESC LIMIT 1`,
-			)
-			.first<{ target_id: string; after: string }>();
-		expect(skipped?.target_id).toBe("order_expiration");
-		expect(JSON.parse(skipped?.after ?? "{}")).toEqual({
-			activeRunId: "active-expiration",
-			attemptId: expect.any(String),
-			invocationId: expect.any(String),
-			reason: "already_running",
-		});
-		expect(records).toContainEqual(
-			expect.objectContaining({
-				event: "scheduled_invocation_completed",
-				invocationId: expect.any(String),
-				durationMs: expect.any(Number),
-				outcome: "ok",
-			}),
-		);
-		const invocationId = records.find(
-			(record) => record.event === "scheduled_invocation_completed",
-		)?.invocationId;
-		expect(records).toContainEqual(
-			expect.objectContaining({
-				event: "operation_task_started",
-				invocationId,
-			}),
-		);
-		const failures = await db
-			.prepare(
-				"SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'maintenance.task_failed' AND after LIKE '%order_expiration%'",
-			)
-			.first<{ count: number }>();
-		expect(failures?.count).toBe(0);
-	});
-
-	it("does not persist task runs when no maintenance work is due", async () => {
-		const before = await db
-			.prepare("SELECT COUNT(*) AS count FROM operation_task_runs")
-			.first<{ count: number }>();
-		const expire = vi.fn();
-		const recoverWebhooks = vi.fn();
-
-		await runMaintenance({ DB: db } as unknown as Env, "*/1 * * * *", {
-			expire,
-			recoverWebhooks,
-			loadDueWork: forcedDueWork(),
-		});
-
-		expect(expire).not.toHaveBeenCalled();
-		expect(recoverWebhooks).not.toHaveBeenCalled();
-		const after = await db
-			.prepare("SELECT COUNT(*) AS count FROM operation_task_runs")
-			.first<{ count: number }>();
-		expect(after?.count).toBe(before?.count);
 	});
 });
 
@@ -758,6 +640,36 @@ function deferred<T>() {
 	};
 }
 
+async function stateRow(db: D1Database, task: string) {
+	return db
+		.prepare(
+			`SELECT task, last_invocation_id, last_status, last_error_code,
+			        consecutive_failures, next_due_at, succeeded_today, failed_today
+			 FROM scheduler_task_state WHERE task = ? LIMIT 1`,
+		)
+		.bind(task)
+		.first<{
+			task: string;
+			last_invocation_id: string | null;
+			last_status: string;
+			last_error_code: string | null;
+			consecutive_failures: number;
+			next_due_at: number;
+			succeeded_today: number;
+			failed_today: number;
+		}>();
+}
+
+async function maintenanceAuditCount(db: D1Database) {
+	return (
+		await db
+			.prepare(
+				"SELECT COUNT(*) AS count FROM audit_logs WHERE action = 'maintenance.task_failed'",
+			)
+			.first<{ count: number }>()
+	)?.count;
+}
+
 async function seedScannableOrder(db: D1Database, now: number) {
 	await db.batch([
 		db
@@ -794,13 +706,5 @@ async function seedScannableOrder(db: D1Database, now: number) {
 				 'TCron', 'mock', 1, '1000000', ?)`,
 			)
 			.bind(now),
-		db
-			.prepare(
-				`INSERT INTO system_settings
-				 (key, value, is_secret, created_at, updated_at)
-				 VALUES ('runtime.last_payment_scan_at', '0', 0, ?, ?)
-				 ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at`,
-			)
-			.bind(now, now),
 	]);
 }

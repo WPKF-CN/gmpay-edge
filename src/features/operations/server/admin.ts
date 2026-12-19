@@ -144,31 +144,36 @@ export const getOperationsOverviewFn = createServerFn({
 	const { readDb: db } = await adminContext(
 		systemPermission("operations", "read"),
 	);
-	const [taskRuns, cryptoRates, fiatRates] = await Promise.all([
+	const [taskRuns, cryptoRates, fiatRates, settings] = await Promise.all([
 		loadLatestOperationTaskRuns(
 			db,
 			scheduledTaskCatalog.map((entry) => entry.task),
 		),
 		loadRateSyncConfiguration(db, "crypto"),
 		loadRateSyncConfiguration(db, "fiat"),
+		loadOperationalSettings(db),
 	]);
 	return {
 		rateIntervals: {
 			crypto: cryptoRates.intervalMs,
 			fiat: fiatRates.intervalMs,
 		},
+		scanIntervalMs: settings.paymentScanIntervalMs,
 		taskRuns: taskRuns.map((run) => ({
 			invocationId: run.id,
 			task: run.task,
 			trigger: run.trigger,
 			schedule: run.schedule,
 			status: run.status,
-			startedAt: new Date(run.started_at).toISOString(),
+			startedAt: run.started_at ? new Date(run.started_at).toISOString() : null,
 			completedAt: run.completed_at
 				? new Date(run.completed_at).toISOString()
 				: null,
 			durationMs: run.duration_ms,
 			errorCode: run.error_code,
+			nextDueAt: run.next_due_at
+				? new Date(run.next_due_at).toISOString()
+				: null,
 		})),
 	};
 });
@@ -235,7 +240,7 @@ export const getQueueOverviewFn = createServerFn({ method: "GET" }).handler(
 				.map((run) => ({
 					target_id: run.task,
 					after: JSON.stringify({ code: run.error_code ?? "task_failed" }),
-					created_at: run.completed_at ?? run.started_at,
+					created_at: run.completed_at ?? run.started_at ?? 0,
 				})),
 		].sort((left, right) => right.created_at - left.created_at);
 		const paymentError = recentErrors.find((row) =>

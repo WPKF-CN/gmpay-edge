@@ -37,6 +37,10 @@ GMPay Edge 使用以下五个层级：
 
 ## 扫描完整性与供应商限制
 
+派发由 `scheduler_task_state` 的任务行节流：默认每 5 分钟一次
+（`payments.scan_interval_ms` 最小 60,000 毫秒），失败按指数退避，不再写
+`system_settings` 租约。
+
 生产扫描器不假设一次供应商响应包含全部付款。TRON 跟随 TronGrid `meta.fingerprint` 游标，TON Center v3 使用 `limit`/`offset`，Aptos Indexer 使用 GraphQL offset，Solana 跟随 `getSignaturesForAddress.before`，OKX Funding Bills 跟随官方 `after=billId` 游标。Binance Pay 没有分页游标，因此返回满 100 行时会按时间窗口确定性二分，直到每个子窗口完整。EVM ERC-20 Log 区间拆分为连续且供应商安全的区块窗口。每次历史遍历都以订单创建时间减 15 分钟时钟偏差为下界（TronGrid `min_timestamp`、TON Center `start_utime`/`start_lt`、Aptos `transaction_timestamp`、Solana `blockTime`、Binance/OKX 起始时间），共用地址的终身历史不会进入单次扫描。每个分页适配器都有有界的行数与页数守卫；触达上限时适配器返回最新行并标记为截断扫描，而不是失败，重复的供应商游标仍会显式失败。
 
 定时派发器按 `last_payment_scan_at` 排序活动付款，并且只在 Cloudflare Queues 接受完整批次后才推进该值，因此活动订单多于配置批次时也能公平轮转，入队失败时重试同一批订单。每个订单还在一次完整成功扫描后保存单调递增的供应商游标。空扫描或失败扫描不推进游标；截断扫描只前进到适配器完整覆盖的区块（EVM），或在未扫描部分比返回行更旧时不前进（TRON、TON、Aptos、Solana）。落后于 Log 回看或原生区块窗口的 EVM 游标从窗口边缘恢复并推进到已扫描链头。无法唯一归属到共用地址订单的转账写入审计日志 `payment.scan_unattributed`（每笔转账每天一条），并把游标上限设为该区块以便后续重新发现。已检测的未确认交易在每次扫描（包括地址发现失败的扫描）都按哈希刷新，确认与重组检测不会被供应商故障阻塞。只有 `network`、`authentication`、`rate_limit`、`invalid_response` 故障会改变连接健康状态；单订单扫描上限与逻辑错误只记录 `payment.scan_failed`，不影响连接。
@@ -116,7 +120,7 @@ Worker 已返回或 Queue 暂时失败也不会丢失；定时维护会恢复到
 
 报价优先使用订单币种与支付资产的直接观测；USD、USDT、USDC 在任一侧可互换，因此 `USD` 订单可直接用 `ETH/USDT` 报价 `ETH`。其他法币经 USD 桥接：应付资产数量为 `金额 ÷ USD/法币 ÷ 资产/USDT`，以精确整数运算一次计算并向上取整。订单快照记录两段汇率的乘积作为原始与最终汇率、基点调整之和、较早的观测时间，以及用 `+` 连接的两个来源。已同步的汇率仅在 `expires_at` 之前可用于报价，过期后报价返回汇率不可用，直到下一次同步成功或手动更新；`observed_at = 0` 的内置默认汇率在首次同步替换前仍可报价。
 
-每个汇率页面都有自己的同步设置。加密汇率选择 Binance 或 OKX 与自动同步周期；法币汇率选择服务商（当前为 `exchangerate.host`）、其 API Key、自动同步周期和基点调整。每类都有独立的自动同步开关。每分钟 Cron 跳过已关闭的类别，并仅在保存的周期到期时执行；“立即执行”会先保存当前设置，再忽略自动同步开关和到期检查执行一次。
+每个汇率页面都有自己的同步设置。加密汇率选择 Binance 或 OKX 与自动同步周期；法币汇率选择服务商（当前为 `exchangerate.host`）、其 API Key、自动同步周期和基点调整。每类都有独立的自动同步开关。每分钟 Cron 跳过已关闭的类别，仅在保存的周期到期时于 Cron 内联执行，不发送 Queue 消息；“立即执行”会先保存当前设置，再忽略自动同步开关和到期检查执行一次。
 
 全新数据库只初始化可同步的币对，不用 `0` 伪造行情。首次成功观测前，`raw_rate` 与 `rate` 为空，后台列表显示 `—`，订单报价忽略该行。
 

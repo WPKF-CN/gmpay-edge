@@ -330,11 +330,17 @@
 - Request IDs written to audit rows and echoed in `X-Request-ID` must match
   `^[A-Za-z0-9._:-]{1,128}$`; a missing or invalid client value is replaced by
   a server-generated UUID.
+- Maintenance keeps one bounded state row per task in `scheduler_task_state`
+  instead of appending a run-history row on every tick. Success updates that row
+  with a daily counter; failure stores a consecutive-failure count, an
+  exponential retry window (1, 2, 4, 8, 16, 32, then 60 minutes), and at most one
+  `maintenance.task_failed` audit row per task, error code, and hour. An idle
+  tick or a task inside its backoff window performs no D1 writes, and lease only
+  lives on the task row, not in `system_settings`.
 - Retention cleanup runs on every fifth maintenance minute in bounded chunks
   (250 rows per statement, at most 2,000 rows or two seconds per run) and
   continues on the next retention minute while expired rows remain, so a steady
-  stream of deliveries, receipts, and task runs never outgrows the cleanup and
-  deletes never compete with user requests for the D1 writer every minute.
+  stream of deliveries, receipts, and audit rows never outgrows the cleanup.
 - Provider-event migration `0007_sparkling_wallflower.sql` adds a nullable lease
   token without rewriting existing rows. A claim lasts five minutes (eight
   bounded 30-second EVM lookups plus headroom). Token and expiry checks fence

@@ -99,34 +99,33 @@ export const auditExports = sqliteTable(
 	],
 );
 
-export const operationTaskRuns = sqliteTable(
-	"operation_task_runs",
-	{
-		id: text("id").primaryKey(),
-		task: text("task").notNull(),
-		trigger: text("trigger", { enum: ["manual", "scheduled"] }).notNull(),
-		schedule: text("schedule"),
-		status: text("status", { enum: ["running", "succeeded", "failed"] })
-			.notNull()
-			.default("running"),
-		startedAt: integer("started_at", { mode: "timestamp_ms" }).notNull(),
-		completedAt: integer("completed_at", { mode: "timestamp_ms" }),
-		durationMs: integer("duration_ms"),
-		errorCode: text("error_code"),
-		result: text("result", { mode: "json" }).$type<Record<string, unknown>>(),
-	},
-	(table) => [
-		index("operation_task_runs_task_started_idx").on(
-			table.task,
-			table.startedAt,
-		),
-		index("operation_task_runs_task_status_started_idx").on(
-			table.task,
-			table.status,
-			table.startedAt,
-		),
-		index("operation_task_runs_retention_idx")
-			.on(table.completedAt, table.id)
-			.where(sql`${table.status} IN ('succeeded', 'failed')`),
-	],
-);
+/**
+ * One bounded row per maintenance task. Scheduled work updates its own row only
+ * when it actually runs, so an idle cron tick performs zero D1 writes. Daily
+ * counters roll over in place and failures carry an exponential `next_due_at`
+ * backoff instead of appending one history row per attempt.
+ */
+export const schedulerTaskState = sqliteTable("scheduler_task_state", {
+	task: text("task").primaryKey(),
+	nextDueAt: integer("next_due_at", { mode: "timestamp_ms" })
+		.notNull()
+		.default(sql`0`),
+	leaseUntil: integer("lease_until", { mode: "timestamp_ms" }),
+	lastInvocationId: text("last_invocation_id"),
+	lastTrigger: text("last_trigger", { enum: ["manual", "scheduled"] }),
+	lastStatus: text("last_status", {
+		enum: ["idle", "running", "succeeded", "failed"],
+	})
+		.notNull()
+		.default("idle"),
+	lastErrorCode: text("last_error_code"),
+	lastStartedAt: integer("last_started_at", { mode: "timestamp_ms" }),
+	lastCompletedAt: integer("last_completed_at", { mode: "timestamp_ms" }),
+	lastDurationMs: integer("last_duration_ms"),
+	consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+	dayKey: integer("day_key").notNull().default(0),
+	succeededToday: integer("succeeded_today").notNull().default(0),
+	failedToday: integer("failed_today").notNull().default(0),
+	lastAuditAt: integer("last_audit_at", { mode: "timestamp_ms" }),
+	lastAuditErrorCode: text("last_audit_error_code"),
+});

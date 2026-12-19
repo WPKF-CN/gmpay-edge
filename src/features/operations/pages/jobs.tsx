@@ -65,17 +65,20 @@ export function JobsPage() {
 		crypto: 3_600_000,
 		fiat: 86_400_000,
 	};
+	const scanIntervalMs = query.data?.scanIntervalMs ?? 300_000;
 	const rows: TaskRow[] = scheduledTaskCatalog.map((entry) => {
 		const run = latest.get(entry.task) ?? null;
 		return {
 			...entry,
-			schedule: taskScheduleLabel(entry.task, rateIntervalsMs),
+			schedule: taskScheduleLabel(entry.task, rateIntervalsMs, scanIntervalMs),
 			run,
-			nextExecutionAt: nextTaskExecutionAt(
-				entry.task,
-				run?.startedAt ?? null,
-				rateIntervalsMs,
-			),
+			nextExecutionAt:
+				run?.nextDueAt ??
+				nextTaskExecutionAt(
+					entry.task,
+					run?.startedAt ?? null,
+					rateIntervalsMs,
+				),
 		};
 	});
 	const columns: ColumnDef<TaskRow>[] = [
@@ -94,7 +97,9 @@ export function JobsPage() {
 			id: "executedAt",
 			header: m.jobs_last_execution(),
 			cell: ({ row }) =>
-				row.original.run ? formatDateTime(row.original.run.startedAt) : "—",
+				row.original.run?.startedAt
+					? formatDateTime(row.original.run.startedAt)
+					: "—",
 		},
 		{
 			accessorKey: "nextExecutionAt",
@@ -183,10 +188,13 @@ export function JobsPage() {
 function taskScheduleLabel(
 	task: TaskName,
 	rateIntervalsMs: { crypto: number; fiat: number },
+	scanIntervalMs: number,
 ) {
 	if (task === "payment_defaults") return null;
 	let intervalMs = 60_000;
 	if (task === "retention_cleanup") intervalMs = RETENTION_INTERVAL_MS;
+	if (task === "frequent_cleanup") intervalMs = RETENTION_INTERVAL_MS;
+	if (task === "payment_scan_enqueue") intervalMs = scanIntervalMs;
 	if (task === "crypto_rate_sync") intervalMs = rateIntervalsMs.crypto;
 	if (task === "fiat_rate_sync") intervalMs = rateIntervalsMs.fiat;
 	return m.jobs_schedule_every({

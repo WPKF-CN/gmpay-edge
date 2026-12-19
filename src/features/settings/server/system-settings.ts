@@ -54,7 +54,7 @@ const definitions = {
 	"webhooks.max_attempts": z.number().int().min(1).max(20),
 	"webhooks.timeout_ms": z.number().int().min(1_000).max(30_000),
 	"payments.scan_batch_size": z.number().int().min(1).max(100),
-	"payments.scan_interval_ms": z.number().int().min(15_000).max(3_600_000),
+	"payments.scan_interval_ms": z.number().int().min(60_000).max(3_600_000),
 	"payments.webhook_recovery_interval_ms": z
 		.number()
 		.int()
@@ -96,7 +96,7 @@ const defaults: Record<SettingKey, SettingValue> = {
 	"webhooks.max_attempts": 8,
 	"webhooks.timeout_ms": 10_000,
 	"payments.scan_batch_size": 100,
-	"payments.scan_interval_ms": 60_000,
+	"payments.scan_interval_ms": 300_000,
 	"payments.webhook_recovery_interval_ms": 15 * 60_000,
 	"payments.rpc_health_interval_ms": 15 * 60_000,
 	"payments.reorg_monitor_ms": 86_400_000,

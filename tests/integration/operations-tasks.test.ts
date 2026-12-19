@@ -176,7 +176,7 @@ describe("manual operations tasks", () => {
 		).rejects.toMatchObject({ code: "queue_enqueue_failed" });
 		const run = await db
 			.prepare(
-				"SELECT status, error_code FROM operation_task_runs WHERE task = 'webhook_outbox' ORDER BY started_at DESC, id DESC LIMIT 1",
+				"SELECT last_status AS status, last_error_code AS error_code FROM scheduler_task_state WHERE task = 'webhook_outbox' LIMIT 1",
 			)
 			.first<{ status: string; error_code: string | null }>();
 		expect(run).toEqual({
@@ -243,42 +243,41 @@ describe("manual operations tasks", () => {
 		});
 		release?.();
 		await expect(first).resolves.toEqual({ ok: true });
-		const runs = await db
+		const run = await db
 			.prepare(
-				"SELECT status, COUNT(*) AS count FROM operation_task_runs WHERE task = 'concurrency-test' GROUP BY status",
+				`SELECT last_status AS status, succeeded_today, failed_today
+				 FROM scheduler_task_state WHERE task = 'concurrency-test' LIMIT 1`,
 			)
-			.all<{ status: string; count: number }>();
-		expect(runs.results).toEqual([{ status: "succeeded", count: 1 }]);
+			.first<{
+				status: string;
+				succeeded_today: number;
+				failed_today: number;
+			}>();
+		expect(run).toEqual({
+			status: "succeeded",
+			succeeded_today: 1,
+			failed_today: 0,
+		});
 	});
 
-	it("uses the task lease index when expiring stale runs", async () => {
-		const plan = await db
-			.prepare(
-				`EXPLAIN QUERY PLAN
-				 UPDATE operation_task_runs
-				 SET status = 'failed', completed_at = ?,
-				 duration_ms = MAX(0, ? - started_at),
-				 error_code = 'lease_expired'
-				 WHERE task = ? AND status = 'running' AND started_at <= ?`,
-			)
-			.bind(Date.now(), Date.now(), "lease-plan-test", Date.now())
-			.all<{ detail: string }>();
-
-		expect(plan.results.map(({ detail }) => detail).join("\n")).toContain(
-			"operation_task_runs_task_status_started_idx",
-		);
-	});
-
-	it("expires a stale task lease atomically before starting its replacement", async () => {
+	it("replaces an expired task lease in one state-row update", async () => {
 		const now = Date.now();
 		const staleStartedAt = now - 30 * 60_000 - 1;
 		await db
 			.prepare(
-				`INSERT INTO operation_task_runs
-				 (id, task, trigger, status, started_at)
-				 VALUES ('stale-run', 'stale-lease-test', 'scheduled', 'running', ?)`,
+				`INSERT INTO scheduler_task_state
+				 (task, next_due_at, lease_until, last_invocation_id, last_trigger,
+				  last_status, last_started_at, consecutive_failures)
+				 VALUES ('stale-lease-test', 0, ?, 'stale-run', 'scheduled',
+				         'running', ?, 3)
+				 ON CONFLICT(task) DO UPDATE SET
+				  lease_until = excluded.lease_until,
+				  last_invocation_id = excluded.last_invocation_id,
+				  last_status = 'running',
+				  last_started_at = excluded.last_started_at,
+				  consecutive_failures = 3`,
 			)
-			.bind(staleStartedAt)
+			.bind(staleStartedAt + 30 * 60_000, staleStartedAt)
 			.run();
 
 		await expect(
@@ -289,44 +288,38 @@ describe("manual operations tasks", () => {
 			),
 		).resolves.toEqual({ recovered: true });
 
-		const runs = await db
+		const run = await db
 			.prepare(
-				`SELECT id, status, completed_at, duration_ms, error_code
-				 FROM operation_task_runs WHERE task = 'stale-lease-test'
-				 ORDER BY started_at`,
+				`SELECT last_invocation_id, last_status, consecutive_failures,
+				        succeeded_today
+				 FROM scheduler_task_state WHERE task = 'stale-lease-test'`,
 			)
-			.all<{
-				id: string;
-				status: string;
-				completed_at: number | null;
-				duration_ms: number | null;
-				error_code: string | null;
+			.first<{
+				last_invocation_id: string;
+				last_status: string;
+				consecutive_failures: number;
+				succeeded_today: number;
 			}>();
-		expect(runs.results).toHaveLength(2);
-		expect(runs.results[0]).toEqual({
-			id: "stale-run",
-			status: "failed",
-			completed_at: now,
-			duration_ms: now - staleStartedAt,
-			error_code: "lease_expired",
+		expect(run).toMatchObject({
+			last_status: "succeeded",
+			consecutive_failures: 0,
+			succeeded_today: 1,
 		});
-		expect(runs.results[1]).toMatchObject({
-			status: "succeeded",
-			error_code: null,
-		});
+		expect(run?.last_invocation_id).not.toBe("stale-run");
 	});
 
-	it("reads the newest run per task through one indexed seek each", async () => {
+	it("reads one state row per requested task", async () => {
 		const base = 5_000_000_000_000;
 		await db.batch([
 			db
 				.prepare(
-					`INSERT INTO operation_task_runs (id, task, trigger, status, started_at, completed_at, duration_ms, error_code)
-					 VALUES ('latest-a-old', 'latest-task-a', 'scheduled', 'succeeded', ?, ?, 1, NULL),
-					 ('latest-a-new', 'latest-task-a', 'manual', 'failed', ?, ?, 2, 'task_failed'),
-					 ('latest-b', 'latest-task-b', 'scheduled', 'running', ?, NULL, NULL, NULL)`,
+					`INSERT INTO scheduler_task_state
+					 (task, next_due_at, last_invocation_id, last_trigger, last_status,
+					  last_started_at, last_completed_at, last_duration_ms, last_error_code)
+					 VALUES ('latest-task-a', ?, 'latest-a-new', 'manual', 'failed', ?, ?, 2, 'task_failed'),
+					        ('latest-task-b', ?, 'latest-b', 'scheduled', 'running', ?, NULL, NULL, NULL)`,
 				)
-				.bind(base, base + 1, base + 10, base + 12, base + 20),
+				.bind(base, base + 10, base + 12, base, base + 20),
 		]);
 
 		const runs = await loadLatestOperationTaskRuns(db, [
@@ -338,16 +331,6 @@ describe("manual operations tasks", () => {
 			{ id: "latest-a-new", task: "latest-task-a", status: "failed" },
 			{ id: "latest-b", task: "latest-task-b", status: "running" },
 		]);
-		const plan = await db
-			.prepare(
-				`EXPLAIN QUERY PLAN SELECT id FROM operation_task_runs
-				 INDEXED BY operation_task_runs_task_started_idx
-				 WHERE task = 'latest-task-a' ORDER BY started_at DESC LIMIT 1`,
-			)
-			.all<{ detail: string }>();
-		const details = plan.results.map(({ detail }) => detail).join("\n");
-		expect(details).toContain("operation_task_runs_task_started_idx (task=?)");
-		expect(details).not.toContain("USE TEMP B-TREE");
 	});
 
 	it("emits bounded structured task lifecycle records", async () => {

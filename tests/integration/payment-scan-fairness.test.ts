@@ -1,5 +1,13 @@
 import { Miniflare } from "miniflare";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+	afterAll,
+	beforeAll,
+	beforeEach,
+	describe,
+	expect,
+	it,
+	vi,
+} from "vitest";
 import {
 	advancePaymentScanCursor,
 	refreshPendingPaymentTransactions,
@@ -27,6 +35,10 @@ describe("payment scan scheduling fairness", () => {
 		await seed(db);
 	});
 
+	beforeEach(async () => {
+		await resetPaymentScanSchedule(db);
+	});
+
 	afterAll(async () => miniflare.dispose());
 
 	it("does not advance a scan lease or expose details when Queue rejects the batch", async () => {
@@ -42,28 +54,29 @@ describe("payment scan scheduling fairness", () => {
 			status: 502,
 			message: "Payment Queue rejected the scheduled scan batch",
 		});
+		const run = await db
+			.prepare(
+				"SELECT last_error_code AS error_code, consecutive_failures, next_due_at FROM scheduler_task_state WHERE task = 'payment_scan_enqueue' LIMIT 1",
+			)
+			.first<{
+				error_code: string | null;
+				consecutive_failures: number;
+				next_due_at: number;
+			}>();
+		expect(run?.error_code).toBe("queue_enqueue_failed");
+		expect(run?.consecutive_failures).toBe(1);
 		const leased = await db
 			.prepare(
 				"SELECT COUNT(*) AS count FROM orders WHERE last_payment_scan_at IS NOT NULL",
 			)
 			.first<{ count: number }>();
 		expect(leased?.count).toBe(0);
-		const run = await db
-			.prepare(
-				"SELECT error_code FROM operation_task_runs WHERE task = 'payment_scan_enqueue' ORDER BY started_at DESC, id DESC LIMIT 1",
-			)
-			.first<{ error_code: string | null }>();
-		expect(run?.error_code).toBe("queue_enqueue_failed");
 	});
 
 	it("rotates through active orders instead of starving later rows", async () => {
 		const scanned: string[] = [];
 		for (let run = 0; run < 3; run += 1) {
-			await db
-				.prepare(
-					"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
-				)
-				.run();
+			await resetPaymentScanSchedule(db);
 			const sendBatch = vi.fn().mockImplementation(async (messages) => {
 				const scan = messages.find(
 					(message: { body: { kind: string } }) =>
@@ -99,9 +112,6 @@ describe("payment scan scheduling fairness", () => {
 					  'alchemy-tron-source', 'encrypted', 'active', 1, 'healthy', ?, ?)`,
 				)
 				.bind(now, now),
-			db.prepare(
-				"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
-			),
 		]);
 		const sendBatch = vi.fn().mockResolvedValue(undefined);
 		const env = {
@@ -117,7 +127,7 @@ describe("payment scan scheduling fairness", () => {
 				"UPDATE payment_ingresses SET health_status = 'degraded' WHERE id = 'alchemy-tron'",
 			),
 			db.prepare(
-				"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
+				"UPDATE scheduler_task_state SET next_due_at = 0, lease_until = NULL WHERE task = 'payment_scan_enqueue'",
 			),
 		]);
 		await runMaintenance(env, "*/1 * * * *", dependencies);
@@ -150,7 +160,7 @@ describe("payment scan scheduling fairness", () => {
 		await db.batch([
 			db.prepare("UPDATE orders SET last_payment_scan_at = NULL"),
 			db.prepare(
-				"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
+				"UPDATE scheduler_task_state SET next_due_at = 0, lease_until = NULL WHERE task = 'payment_scan_enqueue'",
 			),
 		]);
 		const sendBatch = vi.fn().mockResolvedValue(undefined);
@@ -219,7 +229,7 @@ describe("payment scan scheduling fairness", () => {
 				"UPDATE system_settings SET value = '2' WHERE key = 'payments.scan_batch_size'",
 			),
 			db.prepare(
-				"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
+				"UPDATE scheduler_task_state SET next_due_at = 0, lease_until = NULL WHERE task = 'payment_scan_enqueue'",
 			),
 			db
 				.prepare(
@@ -293,11 +303,7 @@ describe("payment scan scheduling fairness", () => {
 		]);
 		const sendBatch = vi.fn().mockResolvedValue(undefined);
 		for (let run = 0; run < 2; run += 1) {
-			await db
-				.prepare(
-					"UPDATE system_settings SET value = '0' WHERE key = 'runtime.last_payment_scan_at'",
-				)
-				.run();
+			await resetPaymentScanSchedule(db);
 			await runMaintenance(
 				{ DB: db, PAYMENT_QUEUE: { sendBatch } } as unknown as Env,
 				"*/1 * * * *",
@@ -339,6 +345,16 @@ function paymentSnapshot(
 			  ?, 'connection', 'tron', 1, '1000000', ?)`,
 		)
 		.bind(orderId, asset.id, asset.code, targetValue, now);
+}
+
+async function resetPaymentScanSchedule(db: D1Database) {
+	await db
+		.prepare(
+			`UPDATE scheduler_task_state
+			 SET next_due_at = 0, lease_until = NULL, consecutive_failures = 0
+			 WHERE task = 'payment_scan_enqueue'`,
+		)
+		.run();
 }
 
 async function seed(db: D1Database) {

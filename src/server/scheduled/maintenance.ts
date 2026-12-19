@@ -3,13 +3,12 @@ import {
 	hasOperationalRetentionWork,
 	runOperationalRetentionCleanup,
 } from "#/features/operations/server/operational-retention";
-import {
-	OperationTaskAlreadyRunningError,
-	runTrackedTask,
-} from "#/features/operations/server/task-runs";
+import { runScheduledTask } from "#/features/operations/server/task-runs";
+import { refreshEnabledPaymentConnectionHealth } from "#/features/payment-settings/server/connection-health";
 import {
 	loadRateSyncConfiguration,
 	type RateSyncConfiguration,
+	refreshRateCategoryIfDue,
 } from "#/features/payment-settings/server/exchange-rates";
 import { clearReusableReceivingMethodLockKeys } from "#/features/payment-settings/server/receiving-method-locks";
 import { expireOrders } from "#/features/payments/server/expiration";
@@ -17,8 +16,6 @@ import { recoverProviderEventOutbox } from "#/features/payments/server/provider-
 import type {
 	PaymentEventSourceReconcileMessage,
 	PaymentQueueMessage,
-	PaymentRateSyncMessage,
-	PaymentRpcHealthMessage,
 	PaymentScanMessage,
 } from "#/features/payments/types";
 import {
@@ -33,6 +30,8 @@ type MaintenanceDependencies = {
 	recoverWebhooks: typeof recoverWebhookOutbox;
 	recoverProviderEvents?: typeof recoverProviderEventOutbox;
 	loadDueWork?: typeof loadDueMaintenanceWork;
+	refreshRateCategory?: typeof refreshRateCategoryIfDue;
+	refreshRpcHealth?: typeof refreshEnabledPaymentConnectionHealth;
 };
 
 const maintenanceDefaults: MaintenanceDependencies = {
@@ -40,6 +39,8 @@ const maintenanceDefaults: MaintenanceDependencies = {
 	recoverWebhooks: recoverWebhookOutbox,
 	recoverProviderEvents: recoverProviderEventOutbox,
 	loadDueWork: loadDueMaintenanceWork,
+	refreshRateCategory: refreshRateCategoryIfDue,
+	refreshRpcHealth: refreshEnabledPaymentConnectionHealth,
 };
 
 const CLEANUP_BATCH_SIZE = 500;
@@ -49,9 +50,10 @@ const RETENTION_BATCH_SIZE = 250;
 const RETENTION_MAX_ROWS = 2_000;
 const RETENTION_MAX_DURATION_MS = 2_000;
 
-const MAX_TASK_RUN_RETENTION_MS = 90 * 86_400_000;
-const EXTERNAL_DISPATCH_LEASE_MS = 5 * 60_000;
 const SCHEDULED_WALL_BUDGET_MS = 15 * 60_000;
+const ONE_MINUTE_MS = 60_000;
+const FIVE_MINUTES_MS = 5 * 60_000;
+const EXTERNAL_DISPATCH_LEASE_MS = 5 * 60_000;
 
 export async function runMaintenance(
 	env: Env,
@@ -99,26 +101,17 @@ async function runMaintenanceInvocation(
 	now: number,
 	invocationId: string,
 ) {
-	const runScheduledTask = async (
+	const runScheduled = async (
 		task: string,
+		successIntervalMs: number,
 		run: () => Promise<unknown>,
 	) => {
-		try {
-			return await runTrackedTask(
-				env.DB,
-				{
-					task,
-					trigger: "scheduled",
-					schedule: cron,
-					invocationId,
-				},
-				run,
-			);
-		} catch (error) {
-			if (!(error instanceof OperationTaskAlreadyRunningError)) throw error;
-			await recordSkippedTask(env.DB, error, invocationId, now);
-			return undefined;
-		}
+		const outcome = await runScheduledTask(
+			env.DB,
+			{ task, schedule: cron, invocationId, now, successIntervalMs },
+			run,
+		);
+		return outcome.ran ? outcome.result : undefined;
 	};
 	const settings = await loadOperationalSettings(env.DB);
 	const retentionWork =
@@ -143,31 +136,21 @@ async function runMaintenanceInvocation(
 		cryptoRateConfiguration,
 		fiatRateConfiguration,
 	);
-	const [
-		cryptoRateDispatch,
-		fiatRateDispatch,
-		eventSourceDispatch,
-		rpcDispatch,
-	] = await Promise.all([
-		dueWork.cryptoRateSync
-			? prepareRateSyncDispatch(env.DB, "crypto", now)
-			: null,
-		dueWork.fiatRateSync ? prepareRateSyncDispatch(env.DB, "fiat", now) : null,
-		dueWork.inboundNotifications
-			? preparePaymentEventSourceReconciliation(env.DB, now)
-			: null,
-		dueWork.rpcHealth
-			? prepareRpcHealthDispatch(env.DB, now, settings.rpcHealthIntervalMs)
-			: null,
-	]);
+	const eventSourceDispatch = dueWork.inboundNotifications
+		? await preparePaymentEventSourceReconciliation(env.DB, now)
+		: null;
 
-	const tracked = (name: string, run: () => Promise<unknown>) => ({
+	const tracked = (
+		name: string,
+		successIntervalMs: number,
+		run: () => Promise<unknown>,
+	) => ({
 		name,
-		run: () => runScheduledTask(name, run),
+		run: () => runScheduled(name, successIntervalMs, run),
 	});
 	const tasks = [
 		retentionWork &&
-			tracked("retention_cleanup", async () => {
+			tracked("retention_cleanup", FIVE_MINUTES_MS, async () => {
 				const core = await runRetentionCleanup(
 					env.DB,
 					now,
@@ -186,55 +169,69 @@ async function runMaintenanceInvocation(
 				};
 			}),
 		dueWork.orderExpiration &&
-			tracked("order_expiration", () => dependencies.expire(env, now)),
-		cryptoRateDispatch &&
-			tracked("crypto_rate_sync", () =>
-				enqueueRateSync(env, cryptoRateDispatch, now),
+			tracked("order_expiration", ONE_MINUTE_MS, () =>
+				dependencies.expire(env, now),
 			),
-		fiatRateDispatch &&
-			tracked("fiat_rate_sync", () =>
-				enqueueRateSync(env, fiatRateDispatch, now),
+		dueWork.cryptoRateSync &&
+			tracked("crypto_rate_sync", cryptoRateConfiguration.intervalMs, () =>
+				(dependencies.refreshRateCategory ?? refreshRateCategoryIfDue)(
+					env.DB,
+					"crypto",
+					fetch,
+					now,
+					cryptoRateConfiguration,
+				),
+			),
+		dueWork.fiatRateSync &&
+			tracked("fiat_rate_sync", fiatRateConfiguration.intervalMs, () =>
+				(dependencies.refreshRateCategory ?? refreshRateCategoryIfDue)(
+					env.DB,
+					"fiat",
+					fetch,
+					now,
+					fiatRateConfiguration,
+				),
 			),
 		dueWork.webhookOutbox &&
-			tracked("webhook_outbox", async () => {
+			tracked("webhook_outbox", ONE_MINUTE_MS, async () => {
 				const result = await dependencies.recoverWebhooks(env, now);
 				assertWebhookOutboxRecovered(result);
 				return result;
 			}),
 		dueWork.paymentEventOutbox &&
-			tracked("payment_event_outbox", async () =>
+			tracked("payment_event_outbox", ONE_MINUTE_MS, async () =>
 				dependencies.recoverProviderEvents?.(env, now),
 			),
 		eventSourceDispatch &&
-			tracked("inbound_notifications", () =>
+			tracked("inbound_notifications", ONE_MINUTE_MS, () =>
 				enqueuePaymentEventSourceReconciliation(env, eventSourceDispatch, now),
 			),
-		rpcDispatch &&
-			tracked("rpc_health", () => enqueueRpcHealth(env, rpcDispatch, now)),
+		dueWork.rpcHealth &&
+			tracked("rpc_health", settings.rpcHealthIntervalMs, () =>
+				(
+					dependencies.refreshRpcHealth ?? refreshEnabledPaymentConnectionHealth
+				)(env.DB, 20, undefined, now, settings.rpcHealthIntervalMs),
+			),
 	].filter((task): task is ReturnType<typeof tracked> => Boolean(task));
-	const taskResults = await settleMaintenanceTasks(tasks);
-	const failedTasks = tasks.flatMap((task, index) =>
-		taskResults[index]?.status === "rejected" ? [task.name] : [],
-	);
-	if (failedTasks.length)
-		await recordFailedTasks(env.DB, failedTasks, invocationId, now);
+	await settleMaintenanceTasks(tasks);
 
 	if (dueWork.frequentCleanup)
-		await runScheduledTask("frequent_cleanup", () =>
+		await runScheduled("frequent_cleanup", FIVE_MINUTES_MS, () =>
 			runFrequentCleanup(env.DB, now, settings.immediateReleaseMode),
 		);
 	if (!dueWork.paymentScan) return;
-	if (!(await claimPaymentScan(env.DB, now, settings.paymentScanIntervalMs)))
-		return;
-	await runScheduledTask("payment_scan_enqueue", () =>
-		enqueuePaymentScans(
-			env,
-			now,
-			settings.paymentScanBatchSize,
-			settings.reorgMonitorMs,
-			settings.paymentScanIntervalMs,
-			settings.webhookRecoveryIntervalMs,
-		),
+	await runScheduled(
+		"payment_scan_enqueue",
+		settings.paymentScanIntervalMs,
+		() =>
+			enqueuePaymentScans(
+				env,
+				now,
+				settings.paymentScanBatchSize,
+				settings.reorgMonitorMs,
+				settings.paymentScanIntervalMs,
+				settings.webhookRecoveryIntervalMs,
+			),
 	);
 }
 
@@ -346,15 +343,12 @@ async function hasRetentionCleanupWork(
 	retentionAuditMs: number,
 ) {
 	const cutoff = now - retentionAuditMs;
-	const taskRunCutoff = now - taskRunRetentionMs(retentionAuditMs);
 	const row = await db
 		.prepare(
 			`SELECT
 			 (EXISTS(SELECT 1 FROM rate_limit_counters INDEXED BY rate_limit_counters_expires_idx WHERE expires_at <= ? LIMIT 1)
 			 OR EXISTS(SELECT 1 FROM idempotency_keys INDEXED BY idempotency_keys_expires_idx WHERE expires_at <= ? LIMIT 1)
 			 OR EXISTS(SELECT 1 FROM audit_logs INDEXED BY audit_logs_created_idx WHERE created_at < ? LIMIT 1)
-			 OR EXISTS(SELECT 1 FROM operation_task_runs INDEXED BY operation_task_runs_retention_idx
-			  WHERE status IN ('succeeded','failed') AND completed_at < ? LIMIT 1)
 			 OR EXISTS(SELECT 1 FROM inbound_provider_events INDEXED BY inbound_provider_events_retention_idx
 			  WHERE status IN ('succeeded','ignored','ambiguous','dead') AND processed_at < ? LIMIT 1)
 			 OR EXISTS(SELECT 1 FROM inbound_webhook_receipts INDEXED BY inbound_webhook_receipts_retention_idx WHERE received_at < ? LIMIT 1)
@@ -365,7 +359,7 @@ async function hasRetentionCleanupWork(
 			   AND event.provider_event_id = delivery.provider_event_id
 			  ) LIMIT 1)) AS due`,
 		)
-		.bind(now, now, cutoff, taskRunCutoff, cutoff, cutoff, cutoff)
+		.bind(now, now, cutoff, cutoff, cutoff, cutoff)
 		.first<{ due: number }>();
 	return row?.due === 1;
 }
@@ -406,14 +400,13 @@ async function runRetentionCleanup(
 	now: number,
 	retentionAuditMs: number,
 ) {
-	const taskRunCutoff = now - taskRunRetentionMs(retentionAuditMs);
 	const deadline = performance.now() + RETENTION_MAX_DURATION_MS;
 	let affectedRows = 0;
 	while (affectedRows < RETENTION_MAX_ROWS && performance.now() < deadline) {
 		const remaining = RETENTION_MAX_ROWS - affectedRows;
 		const batchSize = Math.min(
 			RETENTION_BATCH_SIZE,
-			Math.max(1, Math.floor(remaining / 7)),
+			Math.max(1, Math.floor(remaining / 6)),
 		);
 		const statements = [
 			db
@@ -440,15 +433,6 @@ async function runRetentionCleanup(
 				)`,
 				)
 				.bind(now - retentionAuditMs, batchSize),
-			db
-				.prepare(
-					`DELETE FROM operation_task_runs WHERE id IN (
-				 SELECT id FROM operation_task_runs INDEXED BY operation_task_runs_retention_idx
-				 WHERE status IN ('succeeded', 'failed') AND completed_at < ?
-				 ORDER BY completed_at, id LIMIT ?
-				)`,
-				)
-				.bind(taskRunCutoff, batchSize),
 			db
 				.prepare(
 					`DELETE FROM inbound_provider_events WHERE id IN (
@@ -493,10 +477,6 @@ async function runRetentionCleanup(
 		if (changes === 0) break;
 	}
 	return { affectedRows };
-}
-
-function taskRunRetentionMs(retentionAuditMs: number) {
-	return Math.min(retentionAuditMs, MAX_TASK_RUN_RETENTION_MS);
 }
 
 async function runFrequentCleanup(
@@ -549,140 +529,6 @@ async function runFrequentCleanup(
 			clearedReusableLocks +
 			results.reduce((sum, result) => sum + (result.meta.changes ?? 0), 0),
 	};
-}
-
-async function recordFailedTasks(
-	db: D1Database,
-	tasks: string[],
-	invocationId: string,
-	now: number,
-) {
-	await db.batch(
-		tasks.map((task) =>
-			db
-				.prepare(
-					`INSERT INTO audit_logs
-					 (id, action, target_type, target_id, after, created_at)
-					 VALUES (?, 'maintenance.task_failed', 'cron', NULL, ?, ?)`,
-				)
-				.bind(crypto.randomUUID(), JSON.stringify({ invocationId, task }), now),
-		),
-	);
-}
-
-async function recordSkippedTask(
-	db: D1Database,
-	error: OperationTaskAlreadyRunningError,
-	invocationId: string,
-	now: number,
-) {
-	await db
-		.prepare(
-			`INSERT INTO audit_logs
-			 (id, action, target_type, target_id, after, created_at)
-			 VALUES (?, 'maintenance.task_skipped', 'cron', ?, ?, ?)`,
-		)
-		.bind(
-			crypto.randomUUID(),
-			error.task,
-			JSON.stringify({
-				activeRunId: error.activeRunId,
-				attemptId: error.attemptId,
-				invocationId,
-				reason: error.code,
-			}),
-			now,
-		)
-		.run();
-}
-
-type RateSyncDispatch = {
-	category: "crypto" | "fiat";
-	leaseKey: string;
-	leaseUntil: number;
-};
-
-async function prepareRateSyncDispatch(
-	db: D1Database,
-	category: "crypto" | "fiat",
-	now: number,
-): Promise<RateSyncDispatch | null> {
-	const leaseKey = `runtime.${category}_rate_sync_dispatch_lease`;
-	const leaseUntil = now + EXTERNAL_DISPATCH_LEASE_MS;
-	return (await claimDispatchLease(db, leaseKey, now, leaseUntil))
-		? { category, leaseKey, leaseUntil }
-		: null;
-}
-
-async function enqueueRateSync(
-	env: Env,
-	dispatch: RateSyncDispatch,
-	now: number,
-) {
-	return sendPaymentQueueMessages(
-		env,
-		[
-			{
-				kind: "payment.rate_sync",
-				version: 1,
-				category: dispatch.category,
-			} satisfies PaymentRateSyncMessage,
-		],
-		() =>
-			releaseDispatchLease(env.DB, dispatch.leaseKey, dispatch.leaseUntil, now),
-	);
-}
-
-type RpcHealthDispatch = {
-	connectionIds: string[];
-	leaseKey: string;
-	leaseUntil: number;
-};
-
-async function prepareRpcHealthDispatch(
-	db: D1Database,
-	now: number,
-	intervalMs: number,
-): Promise<RpcHealthDispatch | null> {
-	const dueBefore = now - intervalMs;
-	const rows = await db
-		.prepare(
-			`SELECT connection.id FROM payment_ingresses connection
-		 INDEXED BY payment_ingresses_health_due_idx
-		 JOIN payment_rails rail ON rail.code = connection.rail_code
-		 WHERE connection.enabled = 1 AND rail.kind = 'chain'
-		 AND (connection.last_checked_at IS NULL OR connection.last_checked_at <= ?)
-		 ORDER BY connection.last_checked_at IS NOT NULL,
-		 connection.last_checked_at, connection.priority, connection.id LIMIT 20`,
-		)
-		.bind(dueBefore)
-		.all<{ id: string }>();
-	const connectionIds = rows.results.map(({ id }) => id);
-	if (!connectionIds.length) return null;
-	const leaseKey = "runtime.rpc_health_dispatch_lease";
-	const leaseUntil = now + EXTERNAL_DISPATCH_LEASE_MS;
-	return (await claimDispatchLease(db, leaseKey, now, leaseUntil))
-		? { connectionIds, leaseKey, leaseUntil }
-		: null;
-}
-
-async function enqueueRpcHealth(
-	env: Env,
-	dispatch: RpcHealthDispatch,
-	now: number,
-) {
-	return sendPaymentQueueMessages(
-		env,
-		[
-			{
-				kind: "payment.rpc_health",
-				version: 1,
-				connectionIds: dispatch.connectionIds,
-			} satisfies PaymentRpcHealthMessage,
-		],
-		() =>
-			releaseDispatchLease(env.DB, dispatch.leaseKey, dispatch.leaseUntil, now),
-	);
 }
 
 type EventSourceDispatch = {
@@ -746,40 +592,6 @@ async function enqueuePaymentEventSourceReconciliation(
 				),
 			),
 	);
-}
-
-async function claimDispatchLease(
-	db: D1Database,
-	key: string,
-	now: number,
-	leaseUntil: number,
-) {
-	const result = await db
-		.prepare(
-			`INSERT INTO system_settings
-			 (key, value, is_secret, updated_by, created_at, updated_at)
-			 VALUES (?, ?, 0, NULL, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-			 updated_at = excluded.updated_at
-			 WHERE CAST(system_settings.value AS INTEGER) <= ?`,
-		)
-		.bind(key, String(leaseUntil), now, now, now)
-		.run();
-	return result.meta.changes === 1;
-}
-
-async function releaseDispatchLease(
-	db: D1Database,
-	key: string,
-	leaseUntil: number,
-	now: number,
-) {
-	await db
-		.prepare(
-			"UPDATE system_settings SET value = '0', updated_at = ? WHERE key = ? AND value = ?",
-		)
-		.bind(now, key, String(leaseUntil))
-		.run();
 }
 
 async function sendPaymentQueueMessages(
@@ -898,23 +710,4 @@ async function enqueuePaymentScans(
 		enqueued: orders.length,
 		affectedRows: orders.length,
 	};
-}
-
-async function claimPaymentScan(
-	db: D1Database,
-	now: number,
-	intervalMs: number,
-) {
-	const result = await db
-		.prepare(
-			`INSERT INTO system_settings
-			 (key, value, is_secret, updated_by, created_at, updated_at)
-			 VALUES ('runtime.last_payment_scan_at', ?, 0, NULL, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET value = excluded.value,
-			 updated_at = excluded.updated_at
-			 WHERE CAST(system_settings.value AS INTEGER) <= ?`,
-		)
-		.bind(String(now), now, now, now - Math.max(15_000, intervalMs))
-		.run();
-	return result.meta.changes > 0;
 }

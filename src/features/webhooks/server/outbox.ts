@@ -10,6 +10,9 @@ type QueuedDelivery = {
 };
 
 const ENQUEUE_LEASE_MS = 5 * 60_000;
+// A rejected Queue send must not release the row as due on the very next tick;
+// requeue it after a short cool-down so a platform limit cannot spin D1 writes.
+const ENQUEUE_RETRY_DELAY_MS = 5 * 60_000;
 
 export class WebhookOutboxRecoveryError extends DomainError {
 	constructor(readonly result: { queued: number; failed: number }) {
@@ -82,11 +85,12 @@ export async function recoverWebhookOutbox(
 			await env.WEBHOOK_QUEUE.send(message);
 			queued += 1;
 		} catch {
+			const retryAt = now + ENQUEUE_RETRY_DELAY_MS;
 			await env.DB.prepare(
 				`UPDATE webhook_deliveries SET next_attempt_at = ?, updated_at = ?
 				 WHERE id = ? AND status = ? AND attempt_count = ?`,
 			)
-				.bind(now, now, row.id, status, row.attempt_count)
+				.bind(retryAt, now, row.id, status, row.attempt_count)
 				.run();
 			failed += 1;
 		}

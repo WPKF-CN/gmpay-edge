@@ -28,7 +28,7 @@ const operationalSettingsSchema = z.object({
 	webhookMaxAttempts: z.number().int().min(1).max(20),
 	webhookTimeoutMs: z.number().int().min(1_000).max(30_000),
 	paymentScanBatchSize: z.number().int().min(1).max(100),
-	paymentScanIntervalMs: z.number().int().min(15_000).max(3_600_000),
+	paymentScanIntervalMs: z.number().int().min(60_000).max(3_600_000),
 	webhookRecoveryIntervalMs: z.number().int().min(60_000).max(3_600_000),
 	rpcHealthIntervalMs: z.number().int().min(60_000).max(3_600_000),
 	reorgMonitorMs: z.number().int().min(3_600_000).max(604_800_000),
@@ -43,7 +43,7 @@ const defaults: OperationalSettings = {
 	webhookMaxAttempts: 8,
 	webhookTimeoutMs: 10_000,
 	paymentScanBatchSize: 100,
-	paymentScanIntervalMs: 60_000,
+	paymentScanIntervalMs: 300_000,
 	webhookRecoveryIntervalMs: 15 * 60_000,
 	rpcHealthIntervalMs: 15 * 60_000,
 	reorgMonitorMs: 86_400_000,
@@ -66,7 +66,7 @@ const keys = {
 	"retention.audit_ms": "retentionAuditMs",
 } as const;
 
-export async function loadOperationalSettings(db: D1Database) {
+export async function loadOperationalSettings(db: Pick<D1Database, "prepare">) {
 	const rows = await db
 		.prepare(
 			`SELECT key, value FROM system_settings WHERE key IN (${Object.keys(keys)
